@@ -1,0 +1,97 @@
+# Render di repo publik. LOG BISA DIBACA SIAPA SAJA: semua output source privat
+# dialihkan ke file di $RUNNER_TEMP dan tidak dicetak maupun diunggah.
+# Jangan tambahkan trigger pull_request (secret tidak boleh terjangkau PR).
+name: render
+on:
+  repository_dispatch:
+    types: [render-job]
+  workflow_dispatch:
+    inputs:
+      composition: {required: true, default: JamAjaibEp1}
+      quality: {required: true, default: standard}
+      fps: {required: true, default: '30'}
+permissions:
+  contents: write
+concurrency:
+  group: render
+  cancel-in-progress: false
+  queue: max
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      ISSUE: ${{ github.event.client_payload.issueNumber }}
+      STUDIO: harvey-moeid/animation-render-studio
+    steps:
+      - name: Ambil source privat
+        uses: actions/checkout@v4
+        with:
+          repository: harvey-moeid/animation-universe
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: {node-version: '22'}
+      - name: Validasi payload
+        run: |
+          cat > "$RUNNER_TEMP/v.mjs" <<'EOF'
+          import fs from "node:fs";
+          const {validateJob}=await import(process.env.GITHUB_WORKSPACE+"/scripts/job-validate.mjs");
+          const ev=JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH,"utf8"));
+          const id="manual-"+process.env.GITHUB_RUN_ID;
+          const job=ev.client_payload?.composition?ev.client_payload:{composition:ev.inputs?.composition,quality:ev.inputs?.quality,fps:Number(ev.inputs?.fps),jobId:id};
+          if(!validateJob(job).ok) process.exit(1);
+          fs.appendFileSync(process.env.GITHUB_ENV,`COMPOSITION=${job.composition}\nJOB_ID=${job.jobId||id}\nQUALITY=${job.quality}\nFPS=${Number(job.fps)}\n`);
+          EOF
+          node "$RUNNER_TEMP/v.mjs" >/dev/null 2>&1 || { echo "::error::payload tidak valid"; exit 1; }
+      - name: Tandai RENDERING
+        if: env.ISSUE != ''
+        env: {GH_TOKEN: '${{ secrets.STUDIO_TOKEN }}'}
+        run: gh issue edit "$ISSUE" --repo "$STUDIO" --add-label rendering --remove-label queued >/dev/null 2>&1 || echo "::warning::label gagal"
+      - name: Install dan validasi
+        run: |
+          npm ci --no-audit --no-fund > "$RUNNER_TEMP/install.log" 2>&1 || { echo "::error::npm ci gagal"; exit 1; }
+          node scripts/validate.mjs > "$RUNNER_TEMP/validate.log" 2>&1 || { echo "::error::validator gagal"; exit 1; }
+      - name: Render
+        run: |
+          case "$QUALITY" in
+            draft) CRF=28; SCALE=0.5 ;;
+            high) CRF=15; SCALE=1 ;;
+            *) CRF=18; SCALE=1 ;;
+          esac
+          LOG="$RUNNER_TEMP/render.log"
+          START=$SECONDS
+          echo "core: $(nproc)"
+          if ! npx remotion render src/index.ts "$COMPOSITION" out.mp4 --codec=h264 --crf="$CRF" --scale="$SCALE" > "$LOG" 2>&1; then
+            # hanya kategori error yang dicetak, bukan isi log
+            CAT=lain
+            grep -qi 'concurrency' "$LOG" && CAT=concurrency
+            grep -qi 'delayRender' "$LOG" && CAT=delayRender-timeout
+            grep -qiE 'out of memory|heap|SIGKILL' "$LOG" && CAT=memori
+            echo "::error::render gagal (kategori: $CAT)"
+            exit 1
+          fi
+          if [ "$FPS" != "30" ]; then
+            npx remotion ffmpeg -v error -i out.mp4 -r "$FPS" -c:v libx264 -crf "$CRF" -pix_fmt yuv420p -c:a copy out-fps.mp4 >> "$LOG" 2>&1 || { echo "::error::konversi fps gagal"; exit 1; }
+            mv out-fps.mp4 out.mp4
+          fi
+          test -s out.mp4
+          echo "render selesai dalam $(( (SECONDS-START)/60 )) menit"
+      - name: Publikasi Release
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          gh release create "$JOB_ID" out.mp4 --repo "$GITHUB_REPOSITORY" --title "$JOB_ID $COMPOSITION" --notes "Job $JOB_ID, $COMPOSITION, kualitas $QUALITY, $FPS fps." || gh release upload "$JOB_ID" out.mp4 --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Status COMPLETED
+        if: success() && env.ISSUE != ''
+        env: {GH_TOKEN: '${{ secrets.STUDIO_TOKEN }}'}
+        run: |
+          gh issue comment "$ISSUE" --repo "$STUDIO" --body "COMPLETED: MP4 https://github.com/$GITHUB_REPOSITORY/releases/tag/$JOB_ID" >/dev/null || echo "::warning::komentar gagal"
+          gh issue edit "$ISSUE" --repo "$STUDIO" --add-label completed --remove-label queued,rendering,failed >/dev/null || echo "::warning::label gagal"
+          gh issue close "$ISSUE" --repo "$STUDIO" >/dev/null || echo "::warning::tutup gagal"
+      - name: Status FAILED
+        if: (failure() || cancelled()) && env.ISSUE != ''
+        env: {GH_TOKEN: '${{ secrets.STUDIO_TOKEN }}'}
+        run: |
+          gh issue comment "$ISSUE" --repo "$STUDIO" --body "FAILED: render gagal (run $GITHUB_RUN_ID di animation-render)." >/dev/null || echo "::warning::komentar gagal"
+          gh issue edit "$ISSUE" --repo "$STUDIO" --add-label failed --remove-label queued,rendering,completed >/dev/null || echo "::warning::label gagal"
+          gh issue close "$ISSUE" --repo "$STUDIO" >/dev/null || echo "::warning::tutup gagal"
